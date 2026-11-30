@@ -117,8 +117,6 @@ html,body,button,input,select,textarea{font-family:'NanumSquare','Apple SD Gothi
             box-shadow: 0 16px 32px -6px rgba(15, 23, 42, 0.24), 0 6px 14px -3px rgba(79, 70, 229, 0.16);
         }
     </style>
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 </head>
 <body class="min-h-screen pb-14 antialiased selection:bg-brand-500 selection:text-white">
 
@@ -149,7 +147,7 @@ html,body,button,input,select,textarea{font-family:'NanumSquare','Apple SD Gothi
 
                 <!-- Global Reset Button + Active Member Switcher -->
                 <div class="flex items-center gap-2 ml-auto sm:ml-0">
-                    <button type="button" onclick="showToast('팀원 모두의 화면에 일정·장소·음료 현황이 실시간으로 공유됩니다.', 'info')" title="실시간 팀 공유 상태" class="flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/80 text-xs font-bold transition-all active:scale-95 shadow-sm">
+                    <button type="button" onclick="showToast(window.__syncMsg || '연결 상태를 확인 중입니다.', 'info')" title="실시간 팀 공유 상태" class="flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/80 text-xs font-bold transition-all active:scale-95 shadow-sm">
                         <i data-lucide="database" class="w-3.5 h-3.5"></i>
                         <span id="syncBadgeText" class="hidden sm:inline">연결 중…</span>
                     </button>
@@ -687,18 +685,59 @@ html,body,button,input,select,textarea{font-family:'NanumSquare','Apple SD Gothi
         // 컬렉션: unavail/{멤버ID} · votes/{멤버ID} · places/{ID} · drinks/{ID} · history/{ID} · meta/config
         (function () {
             const MEMBER_ORDER = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'];
-            // ▼▼▼ 여기만 수정하세요 (Firebase 콘솔 > 프로젝트 설정 > 내 앱 > SDK 설정에서 복사) ▼▼▼
-            const FIREBASE_CONFIG = {
-                apiKey: "여기에_apiKey",
-                authDomain: "여기에_authDomain",
-                projectId: "여기에_projectId",
-                storageBucket: "여기에_storageBucket",
-                messagingSenderId: "여기에_messagingSenderId",
-                appId: "여기에_appId"
-            };
-            // 팀 전용 방 이름: 길고 추측하기 어렵게 바꾸세요 (Firestore 규칙의 방 이름과 동일해야 함)
+            // ▼▼▼ 팀 전용 방 이름: 길고 추측하기 어렵게 바꾸세요 (영문/숫자/-/_ 8~64자) ▼▼▼
             const ROOM_ID = "jjiim-team-change-me";
+            const API_URL = "/api/store";
             // ▲▲▲ 여기까지 ▲▲▲
+
+            // ---- Vercel 서버 함수(/api/store) 연동 어댑터: 주기적 동기화 + 즉시 반영 ----
+            function makeApiDb() {
+                const subs = []; let store = {}, loaded = false, pending = 0, lastWrite = 0, timer = null, hadError = false;
+                const mkErr = (st) => { const e = new Error('http ' + st);
+                    e.code = st === 404 ? 'api-not-found' : st === 403 ? 'forbidden' : st >= 500 ? 'server-config' : 'network'; return e; };
+                const snapOf = (sb) => sb.kind === 'doc'
+                    ? { exists: sb.path in store, data: () => JSON.parse(store[sb.path] || '{}') }
+                    : { docs: Object.keys(store).filter(k => k.startsWith(sb.path + '/')).map(k => ({ id: k.slice(sb.path.length + 1), data: () => JSON.parse(store[k]) })) };
+                const sigOf = (sb) => sb.kind === 'doc' ? (store[sb.path] || '')
+                    : Object.keys(store).filter(k => k.startsWith(sb.path + '/')).sort().map(k => k + '=' + store[k]).join('|');
+                function notify() {
+                    if (!loaded) return;
+                    subs.forEach(sb => { const g = sigOf(sb); if (!sb.fired || g !== sb.last) { sb.fired = true; sb.last = g; sb.fn(snapOf(sb)); } });
+                }
+                async function poll() {
+                    clearTimeout(timer);
+                    if (!document.hidden) {
+                        try {
+                            const r = await fetch(API_URL + '?room=' + encodeURIComponent(ROOM_ID), { cache: 'no-store' });
+                            if (!r.ok) throw mkErr(r.status);
+                            const j = await r.json();
+                            if (!loaded || (pending === 0 && Date.now() - lastWrite > 4000)) { store = j.data || {}; loaded = true; notify(); }
+                            if (hadError) { hadError = false; window.__lastErrMsg = null; warned = false; window.__syncMsg = '✅ 실시간 공유 정상 (방: ' + ROOM_ID + ')'; updateSyncStatusBadge('live'); }
+                        } catch (e) {
+                            hadError = true;
+                            const err = e && e.code ? e : Object.assign(new Error('network'), { code: 'network' });
+                            subs.forEach(sb => sb.err && sb.err(err));
+                        }
+                    }
+                    timer = setTimeout(poll, hadError ? 8000 : 4000);
+                }
+                document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+                const sub = (kind, path, fn, err) => { subs.push({ kind, path, fn, err }); if (!timer) timer = setTimeout(poll, 0); else if (loaded) notify(); };
+                function write(op, path, data) {
+                    if (op === 'delete') delete store[path];
+                    else if (op === 'merge') store[path] = JSON.stringify({ ...JSON.parse(store[path] || '{}'), ...data });
+                    else store[path] = JSON.stringify(data);
+                    pending++; notify();
+                    return fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ room: ROOM_ID, op, path, data }) })
+                        .then(r => { if (!r.ok) throw mkErr(r.status); return r.json(); })
+                        .catch(e => { throw (e && e.code ? e : Object.assign(new Error('network'), { code: 'network' })); })
+                        .finally(() => { pending--; lastWrite = Date.now(); });
+                }
+                const colObj = (n) => ({ onSnapshot: (fn, err) => sub('col', n, fn, err), orderBy() { return this; }, limit() { return this; } });
+                const docObj = (p) => ({ onSnapshot: (fn, err) => sub('doc', p, fn, err),
+                    set: (d, o) => write(o && o.merge ? 'merge' : 'set', p, d), delete: () => write('delete', p) });
+                return { collection: colObj, doc: docObj };
+            }
             let db = null, warned = false, remote = false;
             const D = { unavail: null, votes: null, places: null, drinks: null, history: null, meta: null };
             const queues = new Map();
@@ -709,11 +748,15 @@ html,body,button,input,select,textarea{font-family:'NanumSquare','Apple SD Gothi
 
             function onErr(e) {
                 console.warn('db error', e);
-                if (!warned) {
-                    warned = true;
-                    showToast('⚠️ 공유 저장에 실패했습니다. Firestore 규칙(권한)과 인터넷 연결을 확인해 주세요.', 'warning');
-                    updateSyncStatusBadge('offline');
-                }
+                const c = e && e.code;
+                const msg = c === 'api-not-found' ? '서버 함수(/api/store)가 배포되지 않았습니다. index.html만 올리지 말고 api 폴더까지 함께 배포하세요.'
+                    : c === 'server-config' ? '서버 저장소(Upstash Redis)가 프로젝트에 연결되지 않았습니다. Vercel > Storage에서 연결 후 재배포하세요.'
+                    : c === 'forbidden' ? '방 이름(ROOM_ID)이 올바르지 않습니다. 영문/숫자/-/_ 8~64자인지, 서버 환경변수 ROOM_ID와 같은지 확인하세요.'
+                    : c === 'network' ? '서버에 연결할 수 없습니다. 인터넷 연결을 확인하세요.'
+                    : '공유 저장 오류: ' + (c || (e && e.message) || '알 수 없음');
+                window.__syncMsg = '❌ ' + msg;
+                if (!warned) { warned = true; updateSyncStatusBadge('offline'); }
+                if (window.__lastErrMsg !== msg) { window.__lastErrMsg = msg; showToast('⚠️ ' + msg, 'warning'); }
             }
             const enqueue = (key, fn) => {
                 const p = (queues.get(key) || Promise.resolve()).then(fn).catch(onErr);
@@ -833,22 +876,18 @@ html,body,button,input,select,textarea{font-family:'NanumSquare','Apple SD Gothi
             };
 
             window.initCloudStorage = async function () {
+                window.__syncMsg = '연결 중입니다…';
                 updateSyncStatusBadge('connecting');
-                try {
-                    if (!FIREBASE_CONFIG.apiKey || FIREBASE_CONFIG.apiKey.startsWith('여기에')) throw new Error('Firebase 설정 필요');
-                    if (!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
-                    const fs = firebase.firestore();
-                    const P = (x) => 'rooms/' + ROOM_ID + '/' + x;
-                    db = { collection: (n) => fs.collection(P(n)), doc: (p) => fs.doc(P(p)) };
-                } catch (e) { console.warn(e); db = null; }
+                try { db = makeApiDb(); } catch (e) { console.warn(e); db = null; }
                 if (!db) {
                     updateSyncStatusBadge('offline');
-                    showToast('⚠️ Firebase 설정이 필요합니다. 파일 안 FIREBASE_CONFIG를 입력해 주세요. (지금은 이 PC에서만 표시)', 'warning');
+                    window.__syncMsg = '❌ 공유 저장소를 초기화하지 못했습니다.';
+                    showToast(window.__syncMsg, 'warning');
                     return;
                 }
-                const timer = setTimeout(() => updateSyncStatusBadge('connecting'), 10000);
+                const timer = setTimeout(() => { if (!window.__lastErrMsg) { window.__syncMsg = '❌ 10초 넘게 응답이 없습니다. 인터넷/방화벽, 설정값, 규칙을 확인하세요.'; updateSyncStatusBadge('offline'); } }, 10000);
                 let loaded = 0;
-                const got = () => { if (++loaded === 6) { clearTimeout(timer); updateSyncStatusBadge('live'); } };
+                const got = () => { if (++loaded === 6) { clearTimeout(timer); warned = false; window.__lastErrMsg = null; window.__syncMsg = '✅ 실시간 공유 정상 (방: ' + ROOM_ID + ')'; updateSyncStatusBadge('live'); } };
                 const watch = (name, query) => {
                     let first = true;
                     query.onSnapshot(snap => {
